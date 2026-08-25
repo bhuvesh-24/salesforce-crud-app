@@ -9,6 +9,9 @@ const jsforce = require('jsforce');
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+// Required on Render (behind proxy)
+app.set('trust proxy', 1);
+
 // Middleware
 app.use(cors({
   origin: process.env.FRONTEND_URL || 'http://localhost:5173',
@@ -16,14 +19,17 @@ app.use(cors({
 }));
 app.use(express.json());
 app.use(cookieParser());
+
 app.use(session({
   secret: process.env.SESSION_SECRET || 'dev-secret-change-me',
   resave: false,
-  saveUninitialized: false,
+  saveUninitialized: true,          // important for PKCE
+  proxy: true,
   cookie: {
-    secure: process.env.NODE_ENV === 'production',
+    secure: true,                   // always true on Render (HTTPS)
     httpOnly: true,
-    maxAge: 24 * 60 * 60 * 1000 // 24 hours
+    sameSite: 'lax',
+    maxAge: 24 * 60 * 60 * 1000
   }
 }));
 
@@ -63,7 +69,17 @@ function getConnection(req) {
 // Start OAuth login (with PKCE)
 app.get('/auth/login', (req, res) => {
   const { codeVerifier, codeChallenge } = generatePKCE();
-  req.session.codeVerifier = codeVerifier; // store for callback
+
+  // Store in session
+  req.session.codeVerifier = codeVerifier;
+
+  // Also store in a short-lived cookie as backup (helps on free tier)
+  res.cookie('pkce_verifier', codeVerifier, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    maxAge: 10 * 60 * 1000 // 10 minutes
+  });
 
   const authUrl = oauth2.getAuthorizationUrl({
     scope: 'api refresh_token offline_access',
@@ -80,21 +96,25 @@ app.get('/auth/callback', async (req, res) => {
     return res.status(400).send('Missing authorization code');
   }
 
-  const codeVerifier = req.session.codeVerifier;
+  // Try session first, then cookie backup
+  let codeVerifier = req.session.codeVerifier || req.cookies.pkce_verifier;
+
   if (!codeVerifier) {
     return res.status(400).send('Missing code verifier. Please try logging in again.');
   }
 
   try {
     const conn = new jsforce.Connection({ oauth2 });
-    // Pass code_verifier for PKCE
     const userInfo = await conn.authorize(code, { code_verifier: codeVerifier });
 
     req.session.accessToken = conn.accessToken;
     req.session.refreshToken = conn.refreshToken;
     req.session.instanceUrl = conn.instanceUrl;
     req.session.userId = userInfo.id;
-    delete req.session.codeVerifier; // clean up
+
+    // Clean up
+    delete req.session.codeVerifier;
+    res.clearCookie('pkce_verifier');
 
     // Redirect back to frontend
     res.redirect(process.env.FRONTEND_URL || 'http://localhost:5173');
@@ -128,7 +148,6 @@ app.post('/auth/logout', (req, res) => {
 
 // ==================== OBJECT METADATA & CRUD ====================
 
-// Supported objects and their default display fields (5-10 fields)
 const OBJECT_FIELDS = {
   Account: ['Id', 'Name', 'Type', 'Industry', 'Phone', 'Website', 'BillingCity', 'AnnualRevenue', 'CreatedDate'],
   Opportunity: ['Id', 'Name', 'StageName', 'Amount', 'CloseDate', 'Probability', 'Type', 'LeadSource', 'CreatedDate'],
@@ -137,7 +156,6 @@ const OBJECT_FIELDS = {
   Case: ['Id', 'CaseNumber', 'Subject', 'Status', 'Priority', 'Origin', 'Type', 'ContactId', 'AccountId', 'CreatedDate']
 };
 
-// Get fields for an object (describe)
 app.get('/api/objects/:objectName/fields', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -168,7 +186,6 @@ app.get('/api/objects/:objectName/fields', async (req, res) => {
   }
 });
 
-// List records with pagination (20 at a time)
 app.get('/api/objects/:objectName/records', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -199,7 +216,6 @@ app.get('/api/objects/:objectName/records', async (req, res) => {
   }
 });
 
-// Get single record
 app.get('/api/objects/:objectName/records/:id', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -218,7 +234,6 @@ app.get('/api/objects/:objectName/records/:id', async (req, res) => {
   }
 });
 
-// Create record
 app.post('/api/objects/:objectName/records', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -245,7 +260,6 @@ app.post('/api/objects/:objectName/records', async (req, res) => {
   }
 });
 
-// Update record
 app.put('/api/objects/:objectName/records/:id', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -271,7 +285,6 @@ app.put('/api/objects/:objectName/records/:id', async (req, res) => {
   }
 });
 
-// Delete record
 app.delete('/api/objects/:objectName/records/:id', async (req, res) => {
   const conn = getConnection(req);
   if (!conn) return res.status(401).json({ error: 'Not authenticated' });
@@ -294,7 +307,6 @@ app.delete('/api/objects/:objectName/records/:id', async (req, res) => {
   }
 });
 
-// Health check
 app.get('/health', (req, res) => {
   res.json({ status: 'ok' });
 });

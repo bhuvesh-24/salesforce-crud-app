@@ -23,12 +23,12 @@ app.use(cookieParser());
 app.use(session({
   secret: process.env.SESSION_SECRET || 'dev-secret-change-me',
   resave: false,
-  saveUninitialized: true,          // important for PKCE
+  saveUninitialized: true,
   proxy: true,
   cookie: {
-    secure: true,                   // always true on Render (HTTPS)
+    secure: true,
     httpOnly: true,
-    sameSite: 'lax',
+    sameSite: 'none',
     maxAge: 24 * 60 * 60 * 1000
   }
 }));
@@ -41,7 +41,6 @@ const oauth2 = new jsforce.OAuth2({
   redirectUri: process.env.SF_CALLBACK_URL
 });
 
-// Generate PKCE code_verifier and code_challenge
 function generatePKCE() {
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
   const codeChallenge = crypto
@@ -51,7 +50,6 @@ function generatePKCE() {
   return { codeVerifier, codeChallenge };
 }
 
-// Helper: get connection from session
 function getConnection(req) {
   if (!req.session.accessToken || !req.session.instanceUrl) {
     return null;
@@ -66,19 +64,16 @@ function getConnection(req) {
 
 // ==================== AUTH ROUTES ====================
 
-// Start OAuth login (with PKCE)
 app.get('/auth/login', (req, res) => {
   const { codeVerifier, codeChallenge } = generatePKCE();
 
-  // Store in session
   req.session.codeVerifier = codeVerifier;
 
-  // Also store in a short-lived cookie as backup (helps on free tier)
   res.cookie('pkce_verifier', codeVerifier, {
     httpOnly: true,
     secure: true,
-    sameSite: 'lax',
-    maxAge: 10 * 60 * 1000 // 10 minutes
+    sameSite: 'none',
+    maxAge: 10 * 60 * 1000
   });
 
   const authUrl = oauth2.getAuthorizationUrl({
@@ -89,14 +84,12 @@ app.get('/auth/login', (req, res) => {
   res.redirect(authUrl);
 });
 
-// OAuth callback (with PKCE)
 app.get('/auth/callback', async (req, res) => {
   const { code } = req.query;
   if (!code) {
     return res.status(400).send('Missing authorization code');
   }
 
-  // Try session first, then cookie backup
   let codeVerifier = req.session.codeVerifier || req.cookies.pkce_verifier;
 
   if (!codeVerifier) {
@@ -112,11 +105,9 @@ app.get('/auth/callback', async (req, res) => {
     req.session.instanceUrl = conn.instanceUrl;
     req.session.userId = userInfo.id;
 
-    // Clean up
     delete req.session.codeVerifier;
     res.clearCookie('pkce_verifier');
 
-    // Redirect back to frontend
     res.redirect(process.env.FRONTEND_URL || 'http://localhost:5173');
   } catch (err) {
     console.error('OAuth callback error:', err);
@@ -124,7 +115,6 @@ app.get('/auth/callback', async (req, res) => {
   }
 });
 
-// Check auth status
 app.get('/auth/status', (req, res) => {
   if (req.session.accessToken) {
     res.json({
@@ -136,7 +126,6 @@ app.get('/auth/status', (req, res) => {
   }
 });
 
-// Logout
 app.post('/auth/logout', (req, res) => {
   req.session.destroy((err) => {
     if (err) {
